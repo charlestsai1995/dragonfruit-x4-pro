@@ -24,6 +24,7 @@
 #include "backup.h"
 #include "serial_bridge.h"
 #include "wifi_ntp.h"
+#include "backlight.h"
 
 /* CPU state lives in main.c; we only ever READ it here (racy across cores, but
  * fine for a diagnostic dump). Anything that MUTATES emulator/CPU state is
@@ -75,6 +76,7 @@ static void cmd_help(void)
     REPLY("  install [list|now|status]  PDB/PRC auto-install from /install");
     REPLY("  backup [NAME|status]       back up RAM DBs to SD /backup (NAME = one DB)");
     REPLY("  restore [NAME|status]      install DBs from SD /backup (NAME = one file)");
+    REPLY("  light [off|low|med|high|cycle|PCT [WARMTH]|status]  frontlight control");
     REPLY("  ntp [sync|status]          sync Wi-Fi NTP clock or inspect NTP status");
     REPLY("  reset          warm-reset the emulated Palm (databases preserved)");
 }
@@ -361,6 +363,56 @@ static void dispatch(char *line)
                   (err && err[0]) ? err : "");
         } else {
             REPLY("ERR usage: ntp [sync|status]");
+        }
+    } else if (strcmp(cmd, "light") == 0) {
+        char *s = strtok(NULL, " \t");
+        if (!s || strcmp(s, "status") == 0) {
+            backlight_level_t lvl;
+            int warmth = BACKLIGHT_WARMTH_NEUTRAL;
+            uint32_t cool = 0, warm = 0;
+            backlight_get_status(&lvl, &warmth, &cool, &warm);
+            REPLY("OK level=%s warmth=%d%% cool=%lu warm=%lu",
+                  backlight_level_name(lvl), warmth,
+                  (unsigned long)cool, (unsigned long)warm);
+        } else {
+            if (strcmp(s, "off") == 0) {
+                backlight_set_level(BACKLIGHT_OFF);
+            } else if (strcmp(s, "low") == 0) {
+                backlight_set_level(BACKLIGHT_LOW);
+            } else if (strcmp(s, "med") == 0 || strcmp(s, "medium") == 0) {
+                backlight_set_level(BACKLIGHT_MEDIUM);
+            } else if (strcmp(s, "high") == 0) {
+                backlight_set_level(BACKLIGHT_HIGH);
+            } else if (strcmp(s, "cycle") == 0) {
+                backlight_cycle();
+            } else {
+                char *end = NULL;
+                long pct = strtol(s, &end, 10);
+                if (end == s || *end != '\0' || pct < 0 || pct > 100) {
+                    REPLY("ERR usage: light [off|low|med|high|cycle|PCT [WARMTH]|status]");
+                    return;
+                }
+                int warmth = BACKLIGHT_WARMTH_NEUTRAL;
+                backlight_get_status(NULL, &warmth, NULL, NULL);
+                char *wtok = strtok(NULL, " \t");
+                if (wtok) {
+                    char *wend = NULL;
+                    long w = strtol(wtok, &wend, 10);
+                    if (wend == wtok || *wend != '\0' || w < 0 || w > 100) {
+                        REPLY("ERR warmth must be 0..100");
+                        return;
+                    }
+                    warmth = (int)w;
+                }
+                backlight_set_raw((int)pct, warmth);
+            }
+            backlight_level_t lvl;
+            int warmth = BACKLIGHT_WARMTH_NEUTRAL;
+            uint32_t cool = 0, warm = 0;
+            backlight_get_status(&lvl, &warmth, &cool, &warm);
+            REPLY("OK level=%s warmth=%d%% cool=%lu warm=%lu",
+                  backlight_level_name(lvl), warmth,
+                  (unsigned long)cool, (unsigned long)warm);
         }
     } else if (strcmp(cmd, "reset") == 0) {
         /* Request a warm reset; the cpu task (sole CPU-state writer) services it. */

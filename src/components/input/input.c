@@ -85,6 +85,17 @@ bool input_pop_power_off(void)
     return true;
 }
 
+/* Latched once per awake capacitive-Home long-hold; drained by the CPU task. */
+static volatile bool backlight_cycle_pending = false;
+
+bool input_pop_backlight_cycle(void)
+{
+    if (!backlight_cycle_pending)
+        return false;
+    backlight_cycle_pending = false;
+    return true;
+}
+
 /* Backup/restore request, latched once per >=1s hold of the UP/DOWN side button
  * (see handle_hold_button below); drained by the CPU task. */
 static volatile input_br_req_t br_req_pending = INPUT_BR_NONE;
@@ -158,7 +169,8 @@ static bool last_btn_l = false;
 static bool last_btn_m = false;
 static bool last_btn_r = false;
 static bool last_cap_home = false;
-static uint8_t cap_home_idle_polls = 0;
+static TickType_t cap_home_press_tick = 0;
+static bool cap_home_hold_fired = false;
 /* Long-hold timing for the UP/DOWN side buttons (backup/restore trigger) plus
  * the deferred-tap release that emits a single key event on short tap. */
 static TickType_t l_press_tick = 0, r_press_tick = 0;
@@ -454,6 +466,7 @@ esp_err_t input_init(void)
 }
 
 #define BR_HOLD_MS      1000     /* hold >= this -> backup/restore request */
+#define CAP_HOME_HOLD_MS 700     /* hold >= this -> cycle frontlight */
 #define VCHR_PAGE_UP    0x000B   /* vchrPageUp (chrPageUp) */
 #define VCHR_PAGE_DOWN  0x000C   /* vchrPageDown (chrPageDown) */
 #define VCHR_LAUNCH     0x0108   /* vchrLaunch (Home / Applications) */
@@ -504,19 +517,9 @@ void input_poll(void)
                      err, status, gpio_get_level(PIN_INT));
         }
 
+        bool cap_home_down = last_cap_home;
         if (err == ESP_OK && (status & 0x80)) {
-            bool have_key = (status & 0x10) != 0;
-            if (have_key) {
-                cap_home_idle_polls = 0;
-                if (!last_cap_home) {
-                    input_inject_key(VCHR_LAUNCH, 0, CMD_KEY_MASK);
-                    ESP_LOGI(TAG, "CAP HOME -> vchrLaunch");
-                }
-                last_cap_home = true;
-            } else {
-                last_cap_home = false;
-                cap_home_idle_polls = 0;
-            }
+            cap_home_down = (status & 0x10) != 0;
 
             uint8_t num_fingers = status & 0x0F;
 
@@ -576,12 +579,31 @@ void input_poll(void)
             }
 
             gt911_write_byte(GT911_STATUS_REG, 0x00);
-        } else if (err == ESP_OK && last_cap_home) {
-            if (++cap_home_idle_polls >= 5) {
-                last_cap_home = false;
-                cap_home_idle_polls = 0;
+        }
+
+        TickType_t now = xTaskGetTickCount();
+        if (cap_home_down && !last_cap_home) {
+            cap_home_press_tick = now;
+            cap_home_hold_fired = false;
+            ESP_LOGI(TAG, "CAP HOME down (status=0x%02X)", status);
+        } else if (cap_home_down && last_cap_home) {
+            if (!cap_home_hold_fired &&
+                (now - cap_home_press_tick) >= pdMS_TO_TICKS(CAP_HOME_HOLD_MS)) {
+                backlight_cycle_pending = true;
+                cap_home_hold_fired = true;
+                ESP_LOGI(TAG, "CAP HOME (long hold %lums) -> backlight cycle",
+                         (unsigned long)((now - cap_home_press_tick) * portTICK_PERIOD_MS));
+            }
+        } else if (!cap_home_down && last_cap_home) {
+            unsigned long held_ms = (unsigned long)((now - cap_home_press_tick) * portTICK_PERIOD_MS);
+            if (!cap_home_hold_fired) {
+                input_inject_key(VCHR_LAUNCH, 0, CMD_KEY_MASK);
+                ESP_LOGI(TAG, "CAP HOME (tap %lums, status=0x%02X) -> vchrLaunch", held_ms, status);
+            } else {
+                ESP_LOGI(TAG, "CAP HOME up (held %lums, status=0x%02X)", held_ms, status);
             }
         }
+        last_cap_home = cap_home_down;
     }
 
     /* --- Hardware buttons (active low). UP/DOWN (Left/Right) tap = Palm page
@@ -591,8 +613,9 @@ void input_poll(void)
      * MIDDLE is the POWER button: a short press (< 1.5s) suspends while awake
      * (vchrHardPower via EvtEnqueueKey) or resumes from light sleep; a long
      * hold (>= 1.5s) shuts down the device (both while awake and while
-     * suspended; see main.c). The capacitive Home button (GT911 HaveKey) maps
-     * to vchrLaunch (Home / Applications Launcher). */
+     * suspended; see main.c). The capacitive Home button (GT911 HaveKey) short
+     * tap maps to vchrLaunch (Home / Applications Launcher), while a long hold
+     * (>= 700ms) cycles the frontlight (off -> low -> medium -> high). */
     bool btn_l = !gpio_get_level(PIN_BTN_L);
     bool btn_m = !gpio_get_level(PIN_BTN_M);
     bool btn_r = !gpio_get_level(PIN_BTN_R);

@@ -22,6 +22,7 @@
 #include "debug_console.h"
 #include "serial_bridge.h"
 #include "wifi_ntp.h"
+#include "backlight.h"
 #include "rom_loader.h"
 #include "layout.h"
 #include "palm_config.h"
@@ -36,12 +37,10 @@ static volatile uint32_t total_cycles = 0;
 
 #if CONFIG_IDF_TARGET_ESP32S3
 /* Xteink X4 Pro: Power button = GPIO3 (active-low), Power latch = GPIO1 (active-high),
- * Touch power = GPIO2 (active-low), Frontlight = GPIO8 (Cool) & GPIO9 (Warm). */
+ * Touch power = GPIO2 (active-low). Frontlight pins live in backlight.c. */
 #define PIN_BTN_POWER     GPIO_NUM_3
 #define PIN_POWER_LATCH   GPIO_NUM_1
 #define PIN_TOUCH_PWR     GPIO_NUM_2
-#define PIN_FL_COOL       GPIO_NUM_8
-#define PIN_FL_WARM       GPIO_NUM_9
 #else
 /* M5Paper middle button = GPIO38 (active-low, external pull-up): the power/
  * wake-sleep button and the light-sleep wake source. */
@@ -462,10 +461,7 @@ static void shutdown_device(bool already_parked)
         vTaskDelay(pdMS_TO_TICKS(20));
 
 #if CONFIG_IDF_TARGET_ESP32S3
-    gpio_hold_dis(PIN_FL_COOL);
-    gpio_set_level(PIN_FL_COOL, 0);
-    gpio_hold_dis(PIN_FL_WARM);
-    gpio_set_level(PIN_FL_WARM, 0);
+    backlight_shutdown();
     gpio_hold_dis(PIN_TOUCH_PWR);
     gpio_set_direction(PIN_TOUCH_PWR, GPIO_MODE_OUTPUT);
     gpio_set_level(PIN_TOUCH_PWR, 1);       /* disable active-low touch rail */
@@ -498,6 +494,7 @@ static void maybe_enter_light_sleep(void)
     }
 
     display_blank_for_sleep();             /* tied to ESP32 power-down, not emu sleep */
+    backlight_sleep();
 
     /* The same long-hold that triggered sleep is often still pressing GPIO38 when
      * we get here. Since GPIO38 is the wake source, wait for it to be released
@@ -557,6 +554,7 @@ static void maybe_enter_light_sleep(void)
     /* Repaint and wake the emulated device while the display task is still parked
      * (so the silkscreen redraw doesn't race the task's own SPI), then release. */
     display_resume_after_wake();
+    backlight_resume();
     wake_emulated_device();
     g_ntp_not_before_tick = xTaskGetTickCount() + pdMS_TO_TICKS(1500);
     if (ntp_was_synced && wifi_ntp_is_synced()) {
@@ -661,6 +659,11 @@ static void cpu_task(void *param)
         if (input_pop_power_key()) {
             uint32_t h = inject_key_event(0x0208 /*vchrHardPower*/, 0, 0x0008 /*commandKeyMask*/);
             if (h) ESP_LOGI(TAG, "POWER key injected -> EvtEnqueueKey=%08lX", (unsigned long)h);
+        }
+
+        if (input_pop_backlight_cycle()) {
+            backlight_level_t lvl = backlight_cycle();
+            ESP_LOGI(TAG, "BACKLIGHT -> %s", backlight_level_name(lvl));
         }
 
         /* On-device backup/restore: a >=1s hold of the UP (backup) / DOWN
@@ -1095,18 +1098,13 @@ void app_main(void)
 {
 #if CONFIG_IDF_TARGET_ESP32S3
     /* Xteink X4 Pro: Assert battery power latch (GPIO 1 HIGH) immediately and
-     * ensure frontlight LEDs (GPIO 8 Cool, GPIO 9 Warm) are off. */
+     * initialize frontlight PWM (GPIO 8 Cool, GPIO 9 Warm, initially off). */
     gpio_hold_dis(PIN_POWER_LATCH);
     gpio_set_direction(PIN_POWER_LATCH, GPIO_MODE_OUTPUT);
     gpio_set_level(PIN_POWER_LATCH, 1);
     gpio_sleep_sel_dis(PIN_POWER_LATCH);
 
-    gpio_hold_dis(PIN_FL_COOL);
-    gpio_set_direction(PIN_FL_COOL, GPIO_MODE_OUTPUT);
-    gpio_set_level(PIN_FL_COOL, 0);
-    gpio_hold_dis(PIN_FL_WARM);
-    gpio_set_direction(PIN_FL_WARM, GPIO_MODE_OUTPUT);
-    gpio_set_level(PIN_FL_WARM, 0);
+    backlight_init();
 #endif
 
     /* Reserve the JIT's executable cache first, while the internal D/IRAM (SRAM1)

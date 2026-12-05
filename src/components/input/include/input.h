@@ -28,6 +28,10 @@ bool input_pop_power_key(void);
  * (consumes the latch). Consumed by the CPU task to shut down the device. */
 bool input_pop_power_off(void);
 
+/* Non-blocking: returns true once per long capacitive-Home hold while AWAKE
+ * (consumes the latch). Consumed by the CPU task to cycle the frontlight. */
+bool input_pop_backlight_cycle(void);
+
 /* Backup/restore request, latched once per >=1s hold of a side button while
  * awake: UP (PIN_BTN_L) = backup, DOWN (PIN_BTN_R) = restore. A short tap of the
  * same button instead pages up/down (deferred tap; see input.c). Drained once by
